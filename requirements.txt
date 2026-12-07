@@ -1,10 +1,9 @@
-fastapi
-titiler.core
-titiler.mosaic
-rio-tiler
-uvicorn
-rasterio
-pydantic
-starlette
-pyproj
-a2wsgi==1.10.8
+# Python 3.14 candidate; raster versions verified on Atlas.
+rio-tiler==9.4.14
+rasterio==1.5.2
+numpy==2.5.5
+pyproj==3.8.0
+morecantile==7.1.0
+pydantic==2.14.4
+fastapi==0.165.2
+uvicorn==0.55.0
