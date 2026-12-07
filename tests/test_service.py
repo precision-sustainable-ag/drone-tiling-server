@@ -49,7 +49,7 @@ class ServiceTests(unittest.TestCase):
         self.addCleanup(env.stop)
         self.client = self.enterContext(TestClient(create_app()))
 
-    def write_raster(self, path=None, crs="EPSG:3857", alpha=True):
+    def write_raster(self, path=None, crs="EPSG:3857", alpha=True, declare_alpha=True):
         path = path or self.path
         bounds = tuple(morecantile.tms.get("WebMercatorQuad").xy_bounds(TILE))
         if crs == "EPSG:32617":
@@ -59,15 +59,21 @@ class ServiceTests(unittest.TestCase):
         if alpha:
             data[3, :, :128] = 255
             data[3, :, 128:] = 0
+        # Declare TIFF ExtraSamples at creation time; writing colorinterp
+        # afterward did not persist the fourth-band interpretation on Atlas.
+        options = {"alpha": "NON-PREMULTIPLIED" if declare_alpha else "UNSPECIFIED"} if alpha else {}
         with rasterio.open(
             path, "w", driver="GTiff", width=256, height=256,
             count=len(data), dtype="uint8", crs=crs,
             transform=from_bounds(*bounds, 256, 256),
-            photometric="RGB",
+            photometric="RGB", **options,
         ) as dst:
             dst.write(data)
+        with rasterio.open(path) as ds:
             colors = (ColorInterp.red, ColorInterp.green, ColorInterp.blue)
-            dst.colorinterp = colors + ((ColorInterp.alpha,) if alpha else ())
+            if alpha:
+                colors += (ColorInterp.alpha if declare_alpha else ColorInterp.undefined,)
+            self.assertEqual(ds.colorinterp, colors)
 
     def get(self, url="/metadata", params=None, headers=AUTH):
         return self.client.get(
@@ -118,6 +124,13 @@ class ServiceTests(unittest.TestCase):
                 pixels = img.read()
         self.assertEqual(pixels[:, 128, 64].tolist(), [50, 150, 200, 255])
         self.assertEqual(int(pixels[3, 128, 192]), 0)
+
+    def test_undefined_fourth_band_is_rejected(self):
+        self.write_raster(declare_alpha=False)
+        for url in ("/metadata", TILE_URL):
+            response = self.get(url)
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(response.json(), {"detail": "Unsupported RGB raster"})
 
     def test_authentication_required(self):
         for headers in ({}, {"Authorization": "Bearer wrong"},
