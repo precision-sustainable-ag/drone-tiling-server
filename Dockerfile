@@ -1,30 +1,8 @@
-FROM python:3.13.3-slim
-
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    python3-dev \
-    gdal-bin \
-    libgdal-dev \
-    && rm -rf /var/lib/apt/lists/*
-
+FROM python:3.14-bookworm
 ENV PYTHONUNBUFFERED=1
-ENV GDAL_CACHEMAX=75%
-ENV GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR
-ENV PYTHONPATH=/app
-
-# Create and set working directory
 WORKDIR /app
-
-# Copy requirements first to leverage Docker cache
-COPY requirements.txt /app/
-RUN pip install --no-cache-dir -r requirements.txt
-
-# Copy the main.py file
-COPY main.py /app/
-
-# Expose port
-EXPOSE 8000
-
-# Run the application
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+COPY requirements.txt ./
+RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt
+COPY main.py ./
+# Internal service only; same-allocation network design still needs validation.
+CMD ["python", "main.py"]

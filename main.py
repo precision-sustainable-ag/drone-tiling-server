@@ -1,149 +1,233 @@
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel
-from typing import Optional
-from datetime import datetime
-from fastapi.middleware.cors import CORSMiddleware
-from titiler.core.factory import TilerFactory
-from titiler.core.errors import TilerError
-from titiler.mosaic.errors import EmptyMosaicError, NoAssetFoundError
-from rio_tiler.io import COGReader
-from rio_tiler.errors import RioTilerError
-from pyproj import Transformer
+"""Restricted internal RGB raster service for Drone Data Viewer."""
+
+import hmac
 import logging
+import math
 import os
+import re
+import stat
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from uuid import UUID
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+import morecantile
+import rasterio
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from rasterio.crs import CRS
+from rasterio.enums import ColorInterp
+from rasterio.errors import RasterioError
+from rio_tiler.errors import RioTilerError, TileOutsideBounds
+from rio_tiler.io import Reader
 
-app = FastAPI(title="COG Tile Server", description="A server for serving tiles of Cloud Optimized GeoTIFFs",)
+LOG = logging.getLogger(__name__)
+TMS = morecantile.tms.get("WebMercatorQuad")
+TOKEN_PATTERN = re.compile(r"[0-9a-f]{64}")
+SEGMENT_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+ORTHOPHOTO_NAMES = {"odm_orthophoto.tif", "odm_orthophoto_cog.tif"}
+QUERY_KEYS = {"organization_id", "flight_id", "artifact"}
 
-# Constants
-DATA_DIR = os.getenv("COG_STORAGE_PATH", "/data")
 
-ALLOWED_ORIGINS = [
-    o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()
-] or ["*"]
-
-DEFAULT_CACHE_CONTROL = os.getenv("DEFAULT_CACHE_CONTROL", "public, max-age=3600")
-
-# Add CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["GET"],
-    allow_headers=["*"],
-)
-
-# Create TilerFactory instance
-cog = TilerFactory()
-
-# Register TiTiler routes with prefix
-app.include_router(cog.router, prefix="/cog")
-
-def transform_bounds(bounds, from_epsg="EPSG:32617", to_epsg="EPSG:4326"):
-    """Transform bounds from one CRS to another."""
-    transformer = Transformer.from_crs(from_epsg, to_epsg, always_xy=True)
-    minx, miny = transformer.transform(bounds[0], bounds[1])
-    maxx, maxy = transformer.transform(bounds[2], bounds[3])
-    return [minx, miny, maxx, maxy]
-
-def get_full_url(path: str) -> str:
-    """Construct full URL for the COG file."""
-    # Remove leading slash if present
-    path = path.lstrip('/')
-    return os.path.join(DATA_DIR, path)
-
-# Custom endpoint for getting COG metadata
-@app.get("/metadata/{cog_path:path}")
-async def get_cog_metadata(cog_path: str):
-    """Get metadata for a COG file."""
-    logger.info(f"Fetching metadata for {cog_path}")
+def canonical_guid(value):
     try:
-        # full_path = os.path.join(os.getenv("COG_STORAGE_PATH", ""), cog_path)
-        full_path = get_full_url(cog_path)
+        return str(UUID(value)) == value
+    except (ValueError, AttributeError, TypeError):
+        return False
 
-        if not os.path.exists(full_path):
-            logger.warning(f"File not found: {cog_path}")
-            raise HTTPException(status_code=404, detail=f"File not found: {cog_path}")
-        
-        with COGReader(full_path) as cog:
-            info = cog.info()
-            bounds = cog.bounds
-            geo_bounds = transform_bounds(bounds)
-            band_descriptions = info.band_descriptions
-            band_names = [desc[1] for desc in band_descriptions] if band_descriptions else [f"band{i+1}" for i in range(info.count)]
-            return {
-                "bounds": bounds,
-                "geographic_bounds": geo_bounds,
-                "minzoom": cog.minzoom,
-                "maxzoom": cog.maxzoom,
-                "width": cog.width,
-                "height": cog.height,
-                "crs": str(cog.crs),
-                "url": full_path,
-                "band_count": info.count,
-                "band_names": band_names
-            }
-    except Exception as e:
-        logger.exception(f"Error getting metadata: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
 
-# Custom endpoint to validate if a file exists
-@app.get("/validate/{cog_path:path}")
-async def validate_cog(cog_path: str):
-    """Validate if a COG file exists and is readable."""
+@dataclass(frozen=True)
+class Settings:
+    site_root: Path
+    organizations: frozenset[str]
+    token: str = field(repr=False)
+
+    @classmethod
+    def from_env(cls, env=None):
+        env = os.environ if env is None else env
+        raw_root = env.get("COG_STORAGE_PATH", "")
+        organizations = frozenset(
+            item.strip()
+            for item in env.get("TILER_ALLOWED_ORGANIZATIONS", "").split(",")
+            if item.strip()
+        )
+        token = env.get("TILER_SERVICE_TOKEN", "")
+        if not raw_root or not Path(raw_root).is_absolute():
+            raise RuntimeError("COG_STORAGE_PATH must be an absolute directory")
+        if not organizations or not all(map(canonical_guid, organizations)):
+            raise RuntimeError("TILER_ALLOWED_ORGANIZATIONS requires canonical GUIDs")
+        if not TOKEN_PATTERN.fullmatch(token):
+            raise RuntimeError("TILER_SERVICE_TOKEN requires 64 lowercase hex characters")
+        try:
+            site_root = Path(raw_root).resolve(strict=True) / "site-id"
+            if site_root.is_symlink() or not site_root.is_dir():
+                raise OSError
+        except (OSError, ValueError, RuntimeError):
+            raise RuntimeError("Configured site-id directory is unavailable") from None
+        return cls(site_root, organizations, token)
+
+
+def authenticate(request: Request):
+    settings = request.app.state.settings
+    headers = request.headers.getlist("authorization")
+    expected = "Bearer " + settings.token
+    if (
+        len(headers) != 1
+        or not hmac.compare_digest(headers[0].encode("utf-8"), expected.encode("ascii"))
+    ):
+        raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
+    return settings
+
+
+def resolve_artifact(settings, organization_id, flight_id, artifact):
+    """Resolve a trusted producer's local TIFF; reject links beneath site-id."""
+    if not canonical_guid(organization_id) or not canonical_guid(flight_id):
+        raise HTTPException(400, "Invalid raster reference")
+    if organization_id not in settings.organizations:
+        raise HTTPException(404, "Raster unavailable")
+
+    parts = artifact.split("/")
+    if (
+        len(artifact) > 512
+        or not all(SEGMENT_PATTERN.fullmatch(part) for part in parts)
+        or parts[-1] not in ORTHOPHOTO_NAMES
+    ):
+        raise HTTPException(400, "Invalid raster reference")
+
+    flight_root = settings.site_root / organization_id / "flights" / flight_id
+    components = [organization_id, "flights", flight_id, *parts]
+    candidate = settings.site_root
     try:
-        full_url = get_full_url(cog_path)
-        if not os.path.exists(full_url):
-            raise HTTPException(status_code=404, detail=f"File not found: {cog_path}")
-        
-        with COGReader(full_url) as cog:
-            return {
-                "status": "valid",
-                "path": cog_path,
-                "url": full_url
-            }
-    except Exception as e:
-        logger.exception(f"Error validating COG: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-    
-# Error handlers
-@app.exception_handler(TilerError)
-async def titiler_exception_handler(request, exc):
-    return {"detail": str(exc)}
+        for index, part in enumerate(components):
+            candidate = candidate / part
+            mode = candidate.lstat().st_mode
+            if index == len(components) - 1:
+                if not stat.S_ISREG(mode):
+                    raise OSError
+            elif not stat.S_ISDIR(mode):
+                raise OSError
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_relative_to(flight_root):
+            raise OSError
+    except (OSError, ValueError, RuntimeError):
+        raise HTTPException(404, "Raster unavailable") from None
+    return resolved
 
-@app.exception_handler(EmptyMosaicError)
-async def mosaic_exception_handler(request, exc):
-    return {"detail": str(exc)}
 
-@app.exception_handler(NoAssetFoundError)
-async def mosaic_exception_handler(request, exc):
-    return {"detail": str(exc)}
+def requested_artifact(request: Request):
+    settings = authenticate(request)
+    pairs = request.query_params.multi_items()
+    if len(pairs) != len(QUERY_KEYS) or {key for key, _ in pairs} != QUERY_KEYS:
+        raise HTTPException(400, "Invalid raster parameters")
+    return resolve_artifact(settings, **dict(pairs))
 
-@app.exception_handler(RioTilerError)
-async def riotiler_exception_handler(request, exc):
-    return {"detail": str(exc)}
 
-class ErrorResponse(BaseModel):
-    detail: str
-    timestamp: str
-    request_id: Optional[str] = None
+@contextmanager
+def open_rgb(path):
+    # Only the GTiff driver; do not discover external sidecars. Published
+    # inputs are trusted, immutable local files, not arbitrary uploaded TIFFs.
+    try:
+        with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", PROJ_NETWORK="OFF"):
+            with rasterio.open(path, "r", driver="GTiff") as dataset:
+                colors = (ColorInterp.red, ColorInterp.green, ColorInterp.blue)
+                if (
+                    dataset.driver != "GTiff"
+                    or dataset.crs is None
+                    or dataset.colorinterp not in (colors, colors + (ColorInterp.alpha,))
+                    or any(dtype != "uint8" for dtype in dataset.dtypes)
+                ):
+                    raise HTTPException(422, "Unsupported RGB raster")
+                with Reader(None, dataset=dataset, tms=TMS) as src:
+                    yield src
+    except TileOutsideBounds:
+        raise HTTPException(404, "Tile outside raster") from None
+    except (RasterioError, RioTilerError, OSError, ValueError):
+        LOG.warning("Raster operation failed")
+        raise HTTPException(422, "Raster unreadable") from None
 
-@app.exception_handler(HTTPException)
-async def http_exception_handler(request: Request, exc: HTTPException):
-    return JSONResponse(
-        status_code=exc.status_code,
-        content=ErrorResponse(
-            detail=str(exc.detail),
-            timestamp=datetime.utcnow().isoformat(),
-            request_id=getattr(request.state, 'request_id', None)
-        ).model_dump(),
-        headers=exc.headers
+
+def tile_coordinates(z, x, y):
+    values = (z, x, y)
+    if any(not re.fullmatch(r"(0|[1-9][0-9]{0,9})", value) for value in values):
+        raise HTTPException(400, "Invalid tile coordinates")
+    z, x, y = map(int, values)
+    if not TMS.minzoom <= z <= TMS.maxzoom or not (0 <= x < 2**z and 0 <= y < 2**z):
+        raise HTTPException(400, "Invalid tile coordinates")
+    return z, x, y
+
+
+def create_app():
+    @asynccontextmanager
+    async def lifespan(application):
+        application.state.settings = Settings.from_env()
+        yield
+
+    application = FastAPI(
+        title="Internal RGB raster service",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        redirect_slashes=False,
     )
+
+    @application.middleware("http")
+    async def no_cache(request, call_next):
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @application.exception_handler(Exception)
+    async def unexpected_error(request, exc):
+        LOG.error("Unexpected raster service error: %s", type(exc).__name__)
+        return JSONResponse(
+            {"detail": "Raster service error"}, status_code=500,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @application.get("/health")
+    def health(request: Request):
+        if request.query_params:
+            raise HTTPException(400, "Invalid health parameters")
+        return {"status": "ok"}
+
+    @application.get("/metadata")
+    def metadata(request: Request):
+        path = requested_artifact(request)
+        with open_rgb(path) as src:
+            bounds = src.get_geographic_bounds(CRS.from_epsg(4326))
+            if not all(math.isfinite(value) for value in bounds):
+                raise HTTPException(422, "Invalid raster bounds")
+            return {
+                "geographic_bounds": list(bounds),
+                "minzoom": src.minzoom,
+                "maxzoom": src.maxzoom,
+                "crs": str(src.crs),
+                "width": src.width,
+                "height": src.height,
+                "band_count": src.dataset.count,
+            }
+
+    @application.get("/tiles/{z}/{x}/{y}.png")
+    def tile(request: Request, z: str, x: str, y: str):
+        path = requested_artifact(request)
+        z, x, y = tile_coordinates(z, x, y)
+        with open_rgb(path) as src:
+            image = src.tile(
+                x, y, z, tilesize=256, indexes=(1, 2, 3),
+                resampling_method="bilinear", reproject_method="bilinear",
+            )
+            return Response(image.render(img_format="PNG"), media_type="image/png")
+
+    return application
+
+
+app = create_app()
 
 if __name__ == "__main__":
     import uvicorn
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+
+    uvicorn.run(
+        app, host="127.0.0.1", port=int(os.getenv("PORT", "8000")),
+        access_log=False, proxy_headers=False,
+    )
