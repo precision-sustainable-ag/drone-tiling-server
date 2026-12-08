@@ -179,11 +179,37 @@ class ServiceTests(unittest.TestCase):
         for url in ("/tiles/999/0/0.png", "/tiles/0/1/0.png",
                     "/tiles/0/-1/0.png", "/tiles/a/0/0.png"):
             self.assertEqual(self.get(url).status_code, 400)
-        self.assertEqual(self.get("/tiles/18/0/0.png").status_code, 404)
         self.path.write_bytes(b"not a TIFF")
         response = self.get()
         self.assertEqual(response.status_code, 422)
         self.assertNotIn(str(self.root), response.text)
+
+    def test_outside_raster_is_transparent(self):
+        url = "/tiles/18/0/0.png"
+        response = self.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"], "image/png")
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(self.get(url).content, response.content)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NotGeoreferencedWarning)
+            with MemoryFile(response.content) as mem, mem.open() as img:
+                self.assertEqual((img.width, img.height, img.count), (256, 256, 4))
+                self.assertEqual(img.colorinterp[-1], ColorInterp.alpha)
+                self.assertFalse(np.any(img.read(4)))
+
+    def test_outside_tile_does_not_hide_errors(self):
+        url = "/tiles/18/0/0.png"
+        self.assertEqual(self.get(url, headers={}).status_code, 401)
+        self.assertEqual(self.get(url, params=dict(self.params, organization_id=OTHER)).status_code, 404)
+        self.write_raster(declare_alpha=False)
+        self.assertEqual(self.get(url).status_code, 422)
+        self.path.write_bytes(b"not a TIFF")
+        self.assertEqual(self.get(url).status_code, 422)
+        self.path.unlink()
+        response = self.get(url)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.headers["cache-control"], "no-store")
 
     def test_cog_filename_is_supported(self):
         cog = self.path.with_name("odm_orthophoto_cog.tif")
