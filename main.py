@@ -6,6 +6,8 @@ import math
 import os
 import re
 import stat
+import struct
+import zlib
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +29,22 @@ TOKEN_PATTERN = re.compile(r"[0-9a-f]{64}")
 SEGMENT_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 ORTHOPHOTO_NAMES = {"odm_orthophoto.tif", "odm_orthophoto_cog.tif"}
 QUERY_KEYS = {"organization_id", "flight_id", "artifact"}
+
+
+def transparent_tile():
+    """Build a deterministic 256x256 RGBA PNG with zero alpha."""
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data +
+                struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff))
+
+    # Each scanline starts with filter type zero, followed by zero RGBA bytes.
+    header = struct.pack(">IIBBBBB", 256, 256, 8, 6, 0, 0, 0)
+    pixels = bytes(256 * (1 + 256 * 4))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
+            chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+
+
+EMPTY_TILE_PNG = transparent_tile()
 
 
 def canonical_guid(value):
@@ -213,10 +231,15 @@ def create_app():
         path = requested_artifact(request)
         z, x, y = tile_coordinates(z, x, y)
         with open_rgb(path) as src:
-            image = src.tile(
-                x, y, z, tilesize=256, indexes=(1, 2, 3),
-                resampling_method="bilinear", reproject_method="bilinear",
-            )
+            try:
+                image = src.tile(
+                    x, y, z, tilesize=256, indexes=(1, 2, 3),
+                    resampling_method="bilinear", reproject_method="bilinear",
+                )
+            except TileOutsideBounds:
+                # An authorized, valid raster has no coverage here.
+                # Do not translate missing files or other errors into imagery.
+                return Response(EMPTY_TILE_PNG, media_type="image/png")
             return Response(image.render(img_format="PNG"), media_type="image/png")
 
     return application
