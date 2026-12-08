@@ -66,10 +66,13 @@ a CRS are supported. External sidecars are disabled; producer-managed internal
 masks/alpha and overviews are expected. This visualization policy is not a
 scientific resampling or measurement contract.
 
+200: valid tile request for an authorized, readable raster, including a
+fully transparent 256 by 256 RGBA PNG when tile rendering raises
+TileOutsideBounds. This represents no coverage, not a missing artifact.
+Partially covered tiles retain their original RGB and alpha rendering.
 400: malformed reference, query or coordinates.
 401: missing/invalid service credential.
-404: outside organization scope, absent/disallowed filesystem object or tile
-outside the raster extent.
+404: outside organization scope or absent/disallowed filesystem object.
 422: unreadable or unsupported raster.
 500: unexpected service error (generic response).
 Responses are non-cacheable (Cache-Control: no-store). The later proxy must
